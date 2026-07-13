@@ -55,3 +55,9 @@ docker-compose.yml
 # Notes and Transcripts (Do not commit these files)
 notes.txt
 raw_transcripts.txt
+meeting_summary.txt
+meeting-output/
+
+# Downloaded third-party source and multi-gigabyte model weights
+third_party/Mega-ASR/
+models/Mega-ASR/
