@@ -23,6 +23,7 @@ places, and topics across chunk boundaries.
 - Optional language detection, final session summary, and raw-transcript
   suppression
 - Configurable microphone, routing, models, output directory, and summary sizes
+- Immutable, validated summarization-model downloads
 
 ## Runtime requirements
 
@@ -121,6 +122,13 @@ python .\AudioToTextNotes.py --no-routing
 
 Run `python .\AudioToTextNotes.py --help` for every option.
 
+The default `facebook/bart-large-cnn` summarizer is pinned to an immutable
+Hugging Face commit and its configuration is checked before Transformers loads
+it. If you select another `--summary-model`, also pass its full 40-character
+commit SHA with `--summary-model-revision`; branch names such as `main` are
+rejected. Only SafeTensors weights and non-executable model/tokenizer data are
+downloaded; summarizers available only as pickle-based weights are rejected.
+
 ## How continuous processing works
 
 The microphone callback places one-second audio blocks in a bounded queue.
@@ -160,6 +168,16 @@ temporary WAV for each chunk is deleted immediately after transcription.
 Transcripts and summaries are ordinary unencrypted text files, so treat the
 output directory as sensitive and apply an appropriate retention policy. Use
 `--no-raw-transcript` when only summarized notes should be retained.
+
+## Dependency security
+
+Qwen-ASR 0.0.6 requires Transformers 4.57.6, and Mega-ASR currently depends on
+the PyTorch/Torchaudio 2.10 pair. Newer releases contain security fixes but are
+not drop-in compatible with this inference stack. AiMeetingNotes limits the
+known exposure by using immutable Mega-ASR and summarizer revisions, rejecting
+unsafe summarizer configuration fields, disabling remote model code, and not
+using the affected Torch JIT or Transformers training paths. Reassess these
+pins when Qwen-ASR or Mega-ASR publishes a compatible dependency update.
 
 ## Development
 

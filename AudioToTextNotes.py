@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import json
 import logging
 import math
 import os
 import queue
+import re
 import sys
 import tempfile
 import threading
@@ -21,6 +23,11 @@ from typing import Any, Sequence
 LOGGER = logging.getLogger("ai_meeting_notes")
 PROJECT_ROOT = Path(__file__).resolve().parent
 SUPPORTED_PYTHON = ((3, 13),)
+DEFAULT_SUMMARY_MODEL = "facebook/bart-large-cnn"
+DEFAULT_SUMMARY_MODEL_REVISION = "37f520fa929c961707657b28798b30c003dd100b"
+FORBIDDEN_MODEL_CONFIG_KEYS = frozenset(
+    {"_attn_implementation_internal", "auto_map"}
+)
 
 
 @dataclass(frozen=True)
@@ -28,7 +35,8 @@ class AppConfig:
     sample_rate: int = 16_000
     chunk_seconds: float = 150.0
     max_backlog_seconds: float = 600.0
-    summary_model: str = "facebook/bart-large-cnn"
+    summary_model: str = DEFAULT_SUMMARY_MODEL
+    summary_model_revision: str = DEFAULT_SUMMARY_MODEL_REVISION
     language: str | None = "English"
     device: str = "auto"
     input_device: str | int | None = None
@@ -128,6 +136,81 @@ def import_dependencies(names: Sequence[str]) -> dict[str, Any]:
             "'python -m pip install -r requirements.txt'."
         )
     return modules
+
+
+def validate_summary_model_snapshot(snapshot: Path) -> None:
+    """Reject configuration fields that can cause remote code to be loaded."""
+
+    primary_config = snapshot / "config.json"
+    if not primary_config.is_file():
+        raise RuntimeError(f"Summary model snapshot has no config.json: {snapshot}")
+    if not any(snapshot.rglob("*.safetensors")):
+        raise RuntimeError(
+            f"Summary model snapshot has no SafeTensors weights: {snapshot}"
+        )
+    config_paths = list(snapshot.rglob("*config*.json"))
+
+    def find_forbidden_keys(value: Any) -> set[str]:
+        if isinstance(value, dict):
+            found = set(FORBIDDEN_MODEL_CONFIG_KEYS.intersection(value))
+            for nested in value.values():
+                found.update(find_forbidden_keys(nested))
+            return found
+        if isinstance(value, list):
+            found: set[str] = set()
+            for nested in value:
+                found.update(find_forbidden_keys(nested))
+            return found
+        return set()
+
+    for config_path in config_paths:
+        try:
+            config = json.loads(config_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as error:
+            raise RuntimeError(
+                f"Summary model configuration is unreadable: {config_path}"
+            ) from error
+        forbidden = find_forbidden_keys(config)
+        if forbidden:
+            names = ", ".join(sorted(forbidden))
+            raise RuntimeError(
+                f"Summary model configuration contains unsafe field(s) {names}: "
+                f"{config_path}"
+            )
+
+
+def download_summary_model(
+    huggingface_hub_module: Any, model: str, revision: str
+) -> Path:
+    """Download an immutable model revision and validate it before loading."""
+
+    if re.fullmatch(r"[0-9a-f]{40}", revision) is None:
+        raise RuntimeError(
+            "--summary-model-revision must be a full 40-character Hugging Face "
+            "commit SHA"
+        )
+    snapshot = Path(
+        huggingface_hub_module.snapshot_download(
+            repo_id=model,
+            revision=revision,
+            allow_patterns=("*.json", "*.txt", "*.model", "*.safetensors"),
+        )
+    ).resolve()
+    validate_summary_model_snapshot(snapshot)
+    return snapshot
+
+
+def create_summary_pipeline(
+    transformers_module: Any, model_path: Path, device: Any
+) -> Any:
+    """Load a validated local snapshot without forwarding loader options."""
+
+    return transformers_module.pipeline(
+        "summarization",
+        model=str(model_path),
+        device=device,
+        trust_remote_code=False,
+    )
 
 
 def resolve_device(torch_module: Any, requested: str) -> str:
@@ -507,7 +590,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Keep Mega-ASR adapter deltas on the GPU for faster route changes.",
     )
     parser.add_argument("--asr-context-characters", type=int, default=2_000)
-    parser.add_argument("--summary-model", default="facebook/bart-large-cnn")
+    parser.add_argument("--summary-model", default=DEFAULT_SUMMARY_MODEL)
+    parser.add_argument(
+        "--summary-model-revision",
+        default=DEFAULT_SUMMARY_MODEL_REVISION,
+        help="Full Hugging Face commit SHA for the summarization model.",
+    )
     parser.add_argument(
         "--language",
         default="English",
@@ -566,6 +654,7 @@ def run(args: argparse.Namespace) -> int:
     dependencies = import_dependencies(
         (
             "numpy",
+            "huggingface_hub",
             "qwen_asr",
             "safetensors",
             "scipy",
@@ -599,10 +688,20 @@ def run(args: argparse.Namespace) -> int:
         keep_delta_on_gpu=args.keep_delta_on_gpu and device == "cuda",
         backend="transformers",
     )
-    LOGGER.info("Loading summarization model '%s'...", args.summary_model)
+    LOGGER.info(
+        "Downloading summarization model '%s' at revision %s...",
+        args.summary_model,
+        args.summary_model_revision,
+    )
+    summary_model_path = download_summary_model(
+        dependencies["huggingface_hub"],
+        args.summary_model,
+        args.summary_model_revision,
+    )
+    LOGGER.info("Loading validated summarization model from '%s'...", summary_model_path)
     pipeline_device: Any = 0 if device == "cuda" else -1
-    summary_pipeline = dependencies["transformers"].pipeline(
-        "summarization", model=args.summary_model, device=pipeline_device
+    summary_pipeline = create_summary_pipeline(
+        dependencies["transformers"], summary_model_path, pipeline_device
     )
     summarizer = TextSummarizer(
         summary_pipeline, args.summary_min_tokens, args.summary_max_tokens
@@ -612,6 +711,7 @@ def run(args: argparse.Namespace) -> int:
         chunk_seconds=args.chunk_seconds,
         max_backlog_seconds=args.max_backlog_seconds,
         summary_model=args.summary_model,
+        summary_model_revision=args.summary_model_revision,
         language=None if args.language.lower() == "auto" else args.language,
         device=device,
         input_device=parse_input_device(args.input_device),
