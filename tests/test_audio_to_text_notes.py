@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -56,6 +57,13 @@ class FakePipeline:
         self.input_sizes.append(len(words))
         self.last_options = options
         return [{"summary_text": " ".join(words[: max(2, len(words) // 4)])}]
+
+
+class FakeTransformers:
+    def pipeline(self, task, **options):
+        self.task = task
+        self.options = options
+        return "pipeline"
 
 
 class FakeSoundFile:
@@ -132,6 +140,44 @@ class ConfigurationTests(unittest.TestCase):
                 app.validate_mega_asr_installation(
                     root / "source", root / "checkpoint", routing_enabled=True
                 )
+
+    def test_summary_model_revision_must_be_an_immutable_commit(self):
+        with self.assertRaisesRegex(RuntimeError, "40-character"):
+            app.download_summary_model(object(), "example/model", "main")
+
+    def test_summary_model_snapshot_rejects_remote_code_fields(self):
+        with tempfile.TemporaryDirectory() as directory:
+            snapshot = Path(directory)
+            (snapshot / "config.json").write_text(
+                json.dumps(
+                    {"nested": {"_attn_implementation_internal": "attacker/repo"}}
+                ),
+                encoding="utf-8",
+            )
+            (snapshot / "model.safetensors").touch()
+            with self.assertRaisesRegex(RuntimeError, "unsafe field"):
+                app.validate_summary_model_snapshot(snapshot)
+
+    def test_summary_model_snapshot_accepts_safe_configuration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            snapshot = Path(directory)
+            (snapshot / "config.json").write_text(
+                json.dumps({"model_type": "bart"}), encoding="utf-8"
+            )
+            (snapshot / "model.safetensors").touch()
+            app.validate_summary_model_snapshot(snapshot)
+
+    def test_summary_pipeline_does_not_forward_loader_only_options(self):
+        transformers = FakeTransformers()
+
+        pipeline = app.create_summary_pipeline(
+            transformers, Path("validated-model"), device=-1
+        )
+
+        self.assertEqual(pipeline, "pipeline")
+        self.assertEqual(transformers.task, "summarization")
+        self.assertNotIn("local_files_only", transformers.options)
+        self.assertFalse(transformers.options["trust_remote_code"])
 
 
 class SummarizerTests(unittest.TestCase):
